@@ -1,13 +1,15 @@
 // ==UserScript==
 // @name         Host Extractor UI (可视化域名抓取)
 // @namespace    https://github.com/zsyo/cf-zt-split-sync
-// @version      1.0.0
-// @description  点击右下角按钮展开深色半透明浮窗，可视化查看、去重、排序所有请求域名（含 WSS），支持单项带序号显示、单项复制与一键全选复制。
+// @version      1.1.0
+// @description  点击按钮展开深色半透明控制台，支持 WebSocket/HTTPS 请求域名去重提取；悬浮按钮支持自由拖拽、磁吸贴边、悬停半隐藏与跨页面位置记忆，采用 Hits-Box 防抖设计。
 // @author       Zephyr
 // @license      MIT
 // @match        *://*/*
 // @grant        GM_setClipboard
 // @grant        GM_notification
+// @grant        GM_getValue
+// @grant        GM_setValue
 // @run-at       document-start
 // ==/UserScript==
 
@@ -16,10 +18,7 @@
 
     if (window.self !== window.top) return;
 
-    // 顶部加一个调试开关，默认关闭。如果你想看日志，手动改成 true
     const DEBUG_MODE = false;
-
-    // 存储被劫持拦截的特殊域名（如WebSocket）
     const hijackedHosts = new Set();
 
     // ================= 【核心拦截：WebSocket】 =================
@@ -33,10 +32,7 @@
                 if (urlObj.host) hijackedHosts.add(urlObj.host);
             }
         } catch (e) {
-            // 只有开启 DEBUG 且带上明确标识，才输出到控制台
-            if (DEBUG_MODE) {
-                console.warn(`[HostExtractor] 拦截 WebSocket 域名失败. 传入的 URL 为:`, url, e);
-            }
+            if (DEBUG_MODE) console.warn(`[HostExtractor] 拦截 WebSocket 域名失败:`, url, e);
         }
         return protocols ? new NativeWebSocket(url, protocols) : new NativeWebSocket(url);
     };
@@ -45,11 +41,11 @@
     // ================= 【核心逻辑：获取最终去重域名列表】 =================
     function getSortedHosts() {
         const finalHosts = new Set();
-        finalHosts.add(window.location.host); // 注入当前页面 Host
+        finalHosts.add(window.location.host);
 
-        hijackedHosts.forEach(h => finalHosts.add(h)); // 注入 WSS 拦截 Host
+        hijackedHosts.forEach(h => finalHosts.add(h));
 
-        const resources = performance.getEntriesByType('resource'); // 注入静态资源 Host
+        const resources = performance.getEntriesByType('resource');
         resources.forEach(entry => {
             try {
                 if (entry.name && entry.name.startsWith('http')) {
@@ -57,45 +53,121 @@
                     if (urlObj.host) finalHosts.add(urlObj.host);
                 }
             } catch (e) {
-                if (DEBUG_MODE) {
-                    console.warn(`[HostExtractor] 解析 performance 资源域名失败. 资源名:`, entry.name, e);
-                }
+                if (DEBUG_MODE) console.warn(`[HostExtractor] 解析 performance 资源域名失败:`, entry.name, e);
             }
         });
 
         return Array.from(finalHosts).sort();
     }
 
-    // ================= 【UI 组件构建】 =================
+    // ================= 【UI 组件与交互逻辑】 =================
     function initUI() {
-        // 1. 创建右下角的常驻悬浮触发按钮
-        const triggerBtn = document.createElement('button');
-        triggerBtn.id = 'he-trigger-btn';
-        triggerBtn.innerText = '📋';
-        triggerBtn.title = '展开域名分流面板';
-        Object.assign(triggerBtn.style, {
-            position: 'fixed', bottom: '20px', right: '20px', zIndex: '999998',
-            width: '42px', height: '42px', borderRadius: '50%',
-            backgroundColor: '#10B981', color: '#FFFFFF', border: 'none',
-            boxShadow: '0 4px 10px rgba(0,0,0,0.3)', cursor: 'pointer', fontSize: '18px',
-            display: 'flex', alignItems: 'center', justifyContent: 'center', transition: 'all 0.2s ease'
+        const BTN_SIZE = 40;
+        const HIDE_OFFSET = 20; // 贴边收起距离
+
+        // 从持久化存储中读取位置
+        const savedSide = GM_getValue('he_dock_side', 'right');
+        const savedYRatio = GM_getValue('he_dock_y_ratio', 0.8);
+
+        let currentDockSide = savedSide;
+        let currentY = savedYRatio * window.innerHeight;
+
+        // 1. 创建防抖外壳容器 (Hitbox Wrapper) - 负责响应鼠标 Hover 和定位
+        const btnWrapper = document.createElement('div');
+        btnWrapper.id = 'he-btn-wrapper';
+        Object.assign(btnWrapper.style, {
+            position: 'fixed',
+            zIndex: '999998',
+            width: `${BTN_SIZE + HIDE_OFFSET + 8}px`, // 足够容纳展开和收起范围
+            height: `${BTN_SIZE}px`,
+            top: `${currentY}px`,
+            bottom: 'auto',
+            right: currentDockSide === 'right' ? '0px' : 'auto',
+            left: currentDockSide === 'left' ? '0px' : 'auto',
+            pointerEvents: 'auto',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: currentDockSide === 'right' ? 'flex-end' : 'flex-start'
         });
 
-        // 2. 创建主展示浮窗面板（默认隐藏）
+        // 2. 创建真实视觉按钮 (Inside Element) - 在 Wrapper 内部平滑位移
+        const triggerBtn = document.createElement('button');
+        triggerBtn.id = 'he-trigger-btn';
+        triggerBtn.innerText = '🌐';
+        triggerBtn.title = '长按按住可拖拽，点击展开域名面板';
+
+        Object.assign(triggerBtn.style, {
+            width: `${BTN_SIZE}px`,
+            height: `${BTN_SIZE}px`,
+            borderRadius: '50%',
+            backgroundColor: '#FFFFFF',
+            color: '#18181B',
+            border: '1px solid rgba(0, 0, 0, 0.12)',
+            boxShadow: '0 4px 12px rgba(0, 0, 0, 0.15), 0 2px 4px rgba(0, 0, 0, 0.08)',
+            cursor: 'grab',
+            fontSize: '16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            userSelect: 'none',
+            touchAction: 'none',
+            transition: 'transform 0.3s cubic-bezier(0.18, 0.89, 0.32, 1.28)',
+            transform: `translateX(${currentDockSide === 'right' ? HIDE_OFFSET : -HIDE_OFFSET}px)`
+        });
+
+        btnWrapper.appendChild(triggerBtn);
+
+        let isDragging = false;
+        let hasMoved = false;
+        let startX = 0, startY = 0;
+        let initialLeft = 0, initialTop = 0;
+
+        // 更新位置及贴边状态
+        function updateBtnPosition(side, y, isHovered = false, saveToStorage = false) {
+            currentDockSide = side;
+            currentY = Math.max(10, Math.min(window.innerHeight - BTN_SIZE - 10, y));
+
+            btnWrapper.style.top = `${currentY}px`;
+            btnWrapper.style.justifyContent = side === 'right' ? 'flex-end' : 'flex-start';
+
+            if (side === 'left') {
+                btnWrapper.style.right = 'auto';
+                btnWrapper.style.left = '0px';
+                triggerBtn.style.transform = `translateX(${isHovered ? 8 : -HIDE_OFFSET}px)`;
+            } else {
+                btnWrapper.style.left = 'auto';
+                btnWrapper.style.right = '0px';
+                triggerBtn.style.transform = `translateX(${isHovered ? -8 : HIDE_OFFSET}px)`;
+            }
+
+            if (saveToStorage) {
+                const yRatio = currentY / window.innerHeight;
+                GM_setValue('he_dock_side', side);
+                GM_setValue('he_dock_y_ratio', yRatio);
+            }
+        }
+
+        // 3. 创建主展示面板
         const panel = document.createElement('div');
         panel.id = 'he-main-panel';
         Object.assign(panel.style, {
-            position: 'fixed', bottom: '75px', right: '20px', zIndex: '999999',
-            width: '390px', maxHeight: '450px', borderRadius: '12px',
-            backgroundColor: 'rgba(23, 23, 23, 0.8)', // 80%透明度的深色（Tailwind Zinc-900）
-            backdropFilter: 'blur(8px)', // 毛玻璃模糊滤镜
-            border: '1px solid rgba(255, 255, 255, 0.15)', // 浅色边界描边
+            position: 'fixed',
+            zIndex: '999999',
+            width: '390px',
+            maxHeight: '450px',
+            borderRadius: '12px',
+            backgroundColor: 'rgba(23, 23, 23, 0.82)',
+            backdropFilter: 'blur(10px)',
+            border: '1px solid rgba(255, 255, 255, 0.15)',
             boxShadow: '0 20px 25px -5px rgba(0,0,0,0.5), 0 10px 10px -5px rgba(0,0,0,0.4)',
-            display: 'none', flexDirection: 'column', overflow: 'hidden',
-            fontFamily: 'system-ui, -apple-system, sans-serif', color: '#E4E4E7'
+            display: 'none',
+            flexDirection: 'column',
+            overflow: 'hidden',
+            fontFamily: 'system-ui, -apple-system, sans-serif',
+            color: '#E4E4E7'
         });
 
-        // 3. 面板头部 Header
+        // 4. 构建 Header
         const header = document.createElement('div');
         Object.assign(header.style, {
             display: 'flex', alignItems: 'center', justifyContent: 'space-between',
@@ -104,12 +176,10 @@
         });
         header.innerHTML = `<span>🌐 Host 捕获控制台</span>`;
 
-        // 头部按钮组
         const headerBtnGroup = document.createElement('div');
         headerBtnGroup.style.display = 'flex';
         headerBtnGroup.style.gap = '8px';
 
-        // 「一键复制全部」按钮
         const copyAllBtn = document.createElement('button');
         copyAllBtn.innerText = '复制全部';
         Object.assign(copyAllBtn.style, {
@@ -117,7 +187,6 @@
             borderRadius: '4px', fontSize: '11px', cursor: 'pointer', fontWeight: '500'
         });
 
-        // 「关闭」按钮
         const closeBtn = document.createElement('button');
         closeBtn.innerText = '✕';
         Object.assign(closeBtn.style, {
@@ -130,34 +199,100 @@
         header.appendChild(headerBtnGroup);
         panel.appendChild(header);
 
-        // 4. 面板内容区（滚动列表）
+        // 5. 构建列表容器
         const listContainer = document.createElement('div');
         Object.assign(listContainer.style, {
             flex: '1', overflowY: 'auto', padding: '8px 12px', fontSize: '12px'
         });
         panel.appendChild(listContainer);
 
-        // ================= 【交互事件绑定】 =================
+        // ================= 【防抖动 Hover 监听】 =================
+        // 关键改动：向固定的 Wrapper 绑定 Hover 事件，绝对不会触发 Hover 循环死锁
+        btnWrapper.addEventListener('mouseenter', () => {
+            if (!isDragging) updateBtnPosition(currentDockSide, currentY, true, false);
+        });
+        btnWrapper.addEventListener('mouseleave', () => {
+            if (!isDragging) updateBtnPosition(currentDockSide, currentY, false, false);
+        });
 
-        triggerBtn.addEventListener('mouseenter', () => { triggerBtn.style.backgroundColor = '#059669'; triggerBtn.style.transform = 'scale(1.05)'; });
-        triggerBtn.addEventListener('mouseleave', () => { triggerBtn.style.backgroundColor = '#10B981'; triggerBtn.style.transform = 'scale(1)'; });
+        // ================= 【拖拽交互】 =================
+        triggerBtn.addEventListener('pointerdown', (e) => {
+            isDragging = true;
+            hasMoved = false;
+            startX = e.clientX;
+            startY = e.clientY;
 
-        triggerBtn.addEventListener('click', (e) => {
-            e.stopPropagation();
+            const rect = btnWrapper.getBoundingClientRect();
+            initialLeft = rect.left;
+            initialTop = rect.top;
+
+            triggerBtn.style.cursor = 'grabbing';
+            triggerBtn.style.transition = 'none';
+            triggerBtn.setPointerCapture(e.pointerId);
+        });
+
+        triggerBtn.addEventListener('pointermove', (e) => {
+            if (!isDragging) return;
+            const dx = e.clientX - startX;
+            const dy = e.clientY - startY;
+
+            if (Math.abs(dx) > 3 || Math.abs(dy) > 3) {
+                hasMoved = true;
+            }
+
+            if (hasMoved) {
+                const newLeft = initialLeft + dx;
+                const newTop = initialTop + dy;
+                btnWrapper.style.left = `${newLeft}px`;
+                btnWrapper.style.top = `${newTop}px`;
+                btnWrapper.style.right = 'auto';
+                triggerBtn.style.transform = 'none'; // 拖拽时消除偏移
+            }
+        });
+
+        triggerBtn.addEventListener('pointerup', (e) => {
+            if (!isDragging) return;
+            isDragging = false;
+            triggerBtn.style.cursor = 'grab';
+            triggerBtn.style.transition = 'transform 0.3s cubic-bezier(0.18, 0.89, 0.32, 1.28)';
+            triggerBtn.releasePointerCapture(e.pointerId);
+
+            if (hasMoved) {
+                const currentRect = btnWrapper.getBoundingClientRect();
+                const windowWidth = window.innerWidth;
+                const centerX = currentRect.left + BTN_SIZE / 2;
+
+                const targetSide = centerX < windowWidth / 2 ? 'left' : 'right';
+                updateBtnPosition(targetSide, currentRect.top, false, true);
+            } else {
+                togglePanel();
+            }
+        });
+
+        function togglePanel() {
             if (panel.style.display === 'none') {
                 renderList();
                 panel.style.display = 'flex';
-                triggerBtn.innerText = '❌';
+
+                const btnRect = btnWrapper.getBoundingClientRect();
+                let panelTop = Math.min(window.innerHeight - 460, Math.max(10, btnRect.top - 200));
+                panel.style.top = `${panelTop}px`;
+
+                if (currentDockSide === 'left') {
+                    panel.style.left = `${btnRect.right + 12}px`;
+                    panel.style.right = 'auto';
+                } else {
+                    panel.style.right = `${(window.innerWidth - btnRect.left) + 12}px`;
+                    panel.style.left = 'auto';
+                }
             } else {
                 panel.style.display = 'none';
-                triggerBtn.innerText = '📋';
             }
-        });
+        }
 
         closeBtn.addEventListener('click', (e) => {
             e.stopPropagation();
             panel.style.display = 'none';
-            triggerBtn.innerText = '📋';
         });
 
         copyAllBtn.addEventListener('click', () => {
@@ -167,7 +302,6 @@
             GM_notification({ text: `已成功复制全部 ${list.length} 个域名！`, title: 'Host Extractor', timeout: 2000 });
         });
 
-        // 动态渲染列表函数
         function renderList() {
             listContainer.innerHTML = '';
             const hosts = getSortedHosts();
@@ -188,22 +322,19 @@
                 item.addEventListener('mouseenter', () => { item.style.backgroundColor = 'rgba(255,255,255,0.08)'; });
                 item.addEventListener('mouseleave', () => { item.style.backgroundColor = 'rgba(255,255,255,0.02)'; });
 
-                // 新增：容器包裹左侧序号和文本，方便进行对齐管理
                 const leftContainer = document.createElement('div');
                 Object.assign(leftContainer.style, {
                     display: 'flex', alignItems: 'center', overflow: 'hidden', marginRight: '12px'
                 });
 
-                // 新增：美化的自增序号数字
                 const numSpan = document.createElement('span');
-                numSpan.innerText = String(index + 1).padStart(2, '0'); // 自动补零对齐
+                numSpan.innerText = String(index + 1).padStart(2, '0');
                 Object.assign(numSpan.style, {
-                    fontFamily: 'monospace', fontWeight: '700', color: '#71717A', // 优雅的暗灰色数字
+                    fontFamily: 'monospace', fontWeight: '700', color: '#71717A',
                     marginRight: '10px', minWidth: '20px', textAlign: 'right', flexShrink: '0',
                     fontSize: '11px'
                 });
 
-                // 域名文本显示
                 const textSpan = document.createElement('span');
                 textSpan.innerText = host;
                 Object.assign(textSpan.style, {
@@ -214,7 +345,6 @@
                 leftContainer.appendChild(numSpan);
                 leftContainer.appendChild(textSpan);
 
-                // 单项复制按钮
                 const singleCopyBtn = document.createElement('button');
                 singleCopyBtn.innerText = '复制';
                 Object.assign(singleCopyBtn.style, {
@@ -243,12 +373,12 @@
             });
         }
 
-        // 确保挂载到页面上
         const interval = setInterval(() => {
             if (document.body) {
                 clearInterval(interval);
-                document.body.appendChild(triggerBtn);
+                document.body.appendChild(btnWrapper);
                 document.body.appendChild(panel);
+                updateBtnPosition(currentDockSide, currentY, false, false);
             }
         }, 100);
     }
