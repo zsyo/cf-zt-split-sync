@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Host Extractor UI (可视化域名抓取)
 // @namespace    https://github.com/zsyo/cf-zt-split-sync
-// @version      1.1.0
-// @description  点击按钮展开深色半透明控制台，支持 WebSocket/HTTPS 请求域名去重提取；悬浮按钮支持自由拖拽、磁吸贴边、悬停半隐藏与跨页面位置记忆，采用 Hits-Box 防抖设计。
+// @version      1.2.1
+// @description  点击按钮展开深色半透明控制台，支持 WebSocket/HTTPS 请求域名去重提取；悬浮按钮支持自由拖拽、磁吸贴边、悬停半隐藏与跨页面位置记忆，支持本次/当前页面/当前网站三级禁用并可通过脚本菜单管理，采用 Hits-Box 防抖设计。
 // @author       Zephyr
 // @license      MIT
 // @match        *://*/*
@@ -10,6 +10,9 @@
 // @grant        GM_notification
 // @grant        GM_getValue
 // @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_registerMenuCommand
 // @run-at       document-start
 // ==/UserScript==
 
@@ -17,6 +20,39 @@
     'use strict';
 
     if (window.self !== window.top) return;
+
+    // ================= 【禁用检查：页面级 / 网站级永久禁用】 =================
+    // 页面键匹配完整网址中 "?" 之前的部分；网站键仅匹配 host
+    const currentPageKey = 'he_disabled_page::' + window.location.href.split('?')[0];
+    const currentSiteKey = 'he_disabled_site::' + window.location.host;
+    const isPageDisabled = GM_getValue(currentPageKey, false);
+    const isSiteDisabled = GM_getValue(currentSiteKey, false);
+
+    // ================= 【脚本菜单：管理禁用规则】 =================
+    // 必须在禁用退出之前注册，否则被永久禁用的页面将无法通过菜单恢复
+    if (isPageDisabled) {
+        GM_registerMenuCommand('解除本页禁用', () => {
+            GM_deleteValue(currentPageKey);
+            GM_notification({ text: '已解除本页禁用，刷新页面后生效', title: 'Host Extractor', timeout: 2000 });
+        });
+    }
+    if (isSiteDisabled) {
+        GM_registerMenuCommand('解除本站禁用', () => {
+            GM_deleteValue(currentSiteKey);
+            GM_notification({ text: '已解除本站禁用，刷新页面后生效', title: 'Host Extractor', timeout: 2000 });
+        });
+    }
+    GM_registerMenuCommand('清除全部禁用记录', () => {
+        const keys = GM_listValues().filter(k => k.startsWith('he_disabled_'));
+        keys.forEach(k => GM_deleteValue(k));
+        GM_notification({
+            text: keys.length > 0 ? `已清除 ${keys.length} 条禁用记录，刷新相关页面后生效` : '当前没有禁用记录',
+            title: 'Host Extractor',
+            timeout: 2000
+        });
+    });
+
+    if (isPageDisabled || isSiteDisabled) return;
 
     const DEBUG_MODE = false;
     const hijackedHosts = new Set();
@@ -117,6 +153,37 @@
 
         btnWrapper.appendChild(triggerBtn);
 
+        // 2.5 创建关闭按钮（悬停悬浮球时出现，点击弹出禁用菜单）
+        const disableBtn = document.createElement('button');
+        disableBtn.id = 'he-disable-btn';
+        disableBtn.innerText = '✕';
+        disableBtn.title = '禁用 Host Extractor';
+        Object.assign(disableBtn.style, {
+            position: 'absolute',
+            top: '50%',
+            width: '24px',
+            height: '24px',
+            borderRadius: '8px',
+            backgroundColor: 'rgba(23, 23, 23, 0.85)',
+            color: '#E4E4E7',
+            border: '1px solid rgba(255, 255, 255, 0.2)',
+            boxShadow: '0 2px 8px rgba(0, 0, 0, 0.3)',
+            cursor: 'pointer',
+            fontSize: '12px',
+            lineHeight: '1',
+            padding: '0',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            userSelect: 'none',
+            fontFamily: 'system-ui, -apple-system, sans-serif',
+            transition: 'opacity 0.15s ease, transform 0.15s ease',
+            opacity: '0',
+            transform: 'translateY(-50%) scale(0.8)',
+            pointerEvents: 'none'
+        });
+        btnWrapper.appendChild(disableBtn);
+
         let isDragging = false;
         let hasMoved = false;
         let startX = 0, startY = 0;
@@ -138,6 +205,15 @@
                 btnWrapper.style.left = 'auto';
                 btnWrapper.style.right = '0px';
                 triggerBtn.style.transform = `translateX(${isHovered ? -8 : HIDE_OFFSET}px)`;
+            }
+
+            // 关闭按钮跟随：始终位于悬浮球朝向页面中心的一侧（按悬停展开后的球位置定位）
+            if (side === 'left') {
+                disableBtn.style.left = '54px';
+                disableBtn.style.right = 'auto';
+            } else {
+                disableBtn.style.left = '-10px';
+                disableBtn.style.right = 'auto';
             }
 
             if (saveToStorage) {
@@ -206,13 +282,160 @@
         });
         panel.appendChild(listContainer);
 
+        // ================= 【禁用菜单：本次 / 当前页面 / 当前网站】 =================
+        let disableMenuOpen = false;
+
+        const disableMenu = document.createElement('div');
+        disableMenu.id = 'he-disable-menu';
+        Object.assign(disableMenu.style, {
+            position: 'fixed',
+            zIndex: '999999',
+            display: 'none',
+            minWidth: '175px',
+            padding: '6px',
+            borderRadius: '10px',
+            backgroundColor: 'rgba(23, 23, 23, 0.88)',
+            backdropFilter: 'blur(10px)',
+            border: '1px solid rgba(255, 255, 255, 0.15)',
+            boxShadow: '0 10px 20px rgba(0, 0, 0, 0.45)',
+            fontFamily: 'system-ui, -apple-system, sans-serif',
+            color: '#E4E4E7'
+        });
+
+        function showDisableBtn() {
+            disableBtn.style.opacity = '1';
+            disableBtn.style.transform = 'translateY(-50%) scale(1)';
+            disableBtn.style.pointerEvents = 'auto';
+        }
+
+        function hideDisableBtn() {
+            disableBtn.style.opacity = '0';
+            disableBtn.style.transform = 'translateY(-50%) scale(0.8)';
+            disableBtn.style.pointerEvents = 'none';
+        }
+
+        function closeDisableMenu() {
+            disableMenuOpen = false;
+            disableMenu.style.display = 'none';
+        }
+
+        function openDisableMenu() {
+            disableMenu.style.display = 'block';
+            const dRect = disableBtn.getBoundingClientRect();
+            const menuH = disableMenu.offsetHeight;
+
+            // 垂直居中于关闭按钮，并约束在视口内
+            let top = dRect.top + dRect.height / 2 - menuH / 2;
+            top = Math.max(10, Math.min(window.innerHeight - menuH - 10, top));
+            disableMenu.style.top = `${top}px`;
+
+            if (currentDockSide === 'right') {
+                disableMenu.style.left = 'auto';
+                disableMenu.style.right = `${window.innerWidth - dRect.left + 8}px`;
+            } else {
+                disableMenu.style.left = `${dRect.right + 8}px`;
+                disableMenu.style.right = 'auto';
+            }
+            disableMenuOpen = true;
+        }
+
+        function hideAllUI() {
+            disableMenuOpen = false;
+            disableMenu.style.display = 'none';
+            disableBtn.style.display = 'none';
+            btnWrapper.style.display = 'none';
+            panel.style.display = 'none';
+        }
+
+        const disableOptions = [
+            {
+                text: '本次禁用',
+                hint: '刷新页面后自动恢复',
+                action: () => hideAllUI()
+            },
+            {
+                text: '对当前页面永久禁用',
+                hint: '仅此网址（不含 ? 后参数）',
+                action: () => {
+                    GM_setValue(currentPageKey, true);
+                    hideAllUI();
+                    GM_notification({ text: 'Host Extractor 已对当前页面永久禁用', title: 'Host Extractor', timeout: 2000 });
+                }
+            },
+            {
+                text: '对当前网站永久禁用',
+                hint: '对整个域名所有页面生效',
+                action: () => {
+                    GM_setValue(currentSiteKey, true);
+                    hideAllUI();
+                    GM_notification({ text: 'Host Extractor 已对当前网站永久禁用', title: 'Host Extractor', timeout: 2000 });
+                }
+            }
+        ];
+
+        disableOptions.forEach(opt => {
+            const item = document.createElement('div');
+            Object.assign(item.style, {
+                padding: '7px 12px',
+                borderRadius: '6px',
+                cursor: 'pointer',
+                transition: 'background-color 0.15s ease',
+                backgroundColor: 'transparent'
+            });
+
+            const mainText = document.createElement('div');
+            mainText.innerText = opt.text;
+            Object.assign(mainText.style, { fontSize: '12px', fontWeight: '500' });
+
+            const hintText = document.createElement('div');
+            hintText.innerText = opt.hint;
+            Object.assign(hintText.style, { fontSize: '10px', color: '#71717A', marginTop: '2px' });
+
+            item.appendChild(mainText);
+            item.appendChild(hintText);
+
+            item.addEventListener('mouseenter', () => { item.style.backgroundColor = 'rgba(255,255,255,0.08)'; });
+            item.addEventListener('mouseleave', () => { item.style.backgroundColor = 'transparent'; });
+
+            item.addEventListener('click', (e) => {
+                e.stopPropagation();
+                closeDisableMenu();
+                opt.action();
+            });
+
+            disableMenu.appendChild(item);
+        });
+
+        disableBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (disableMenuOpen) {
+                closeDisableMenu();
+            } else {
+                openDisableMenu();
+            }
+        });
+
+        // 点击菜单与关闭按钮以外的区域时收起菜单
+        document.addEventListener('click', (e) => {
+            if (disableMenuOpen && !disableMenu.contains(e.target) && !disableBtn.contains(e.target)) {
+                closeDisableMenu();
+                hideDisableBtn();
+            }
+        });
+
         // ================= 【防抖动 Hover 监听】 =================
         // 关键改动：向固定的 Wrapper 绑定 Hover 事件，绝对不会触发 Hover 循环死锁
         btnWrapper.addEventListener('mouseenter', () => {
-            if (!isDragging) updateBtnPosition(currentDockSide, currentY, true, false);
+            if (!isDragging) {
+                updateBtnPosition(currentDockSide, currentY, true, false);
+                showDisableBtn();
+            }
         });
         btnWrapper.addEventListener('mouseleave', () => {
-            if (!isDragging) updateBtnPosition(currentDockSide, currentY, false, false);
+            if (!isDragging) {
+                updateBtnPosition(currentDockSide, currentY, false, false);
+                if (!disableMenuOpen) hideDisableBtn();
+            }
         });
 
         // ================= 【拖拽交互】 =================
@@ -229,6 +452,9 @@
             triggerBtn.style.cursor = 'grabbing';
             triggerBtn.style.transition = 'none';
             triggerBtn.setPointerCapture(e.pointerId);
+
+            closeDisableMenu();
+            hideDisableBtn();
         });
 
         triggerBtn.addEventListener('pointermove', (e) => {
@@ -378,6 +604,7 @@
                 clearInterval(interval);
                 document.body.appendChild(btnWrapper);
                 document.body.appendChild(panel);
+                document.body.appendChild(disableMenu);
                 updateBtnPosition(currentDockSide, currentY, false, false);
             }
         }, 100);
